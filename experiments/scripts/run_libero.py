@@ -1,6 +1,7 @@
 """Reproduce the three pi05 LIBERO-10 configurations without a cluster scheduler."""
 
 import argparse
+from dataclasses import asdict
 import datetime
 import json
 import os
@@ -10,6 +11,8 @@ import socket
 import subprocess
 import time
 import urllib.request
+
+from local_success import LocalSuccessConfig, RECOVERY_COUNTERS, REPLAN_STEPS, TASK_ID, TASK_INSTRUCTION, TASK_NAME
 
 ROOT = Path(__file__).resolve().parents[2]
 EXP = ROOT / "experiments"
@@ -46,6 +49,13 @@ def arguments(argv=None):
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--tasks", type=lambda v: ids(v, 10), default=list(range(10)))
     p.add_argument("--states", type=lambda v: ids(v, 50), default=list(range(50)))
+    defaults = LocalSuccessConfig()
+    p.add_argument("--local-success", action="store_true", help="Recover validated placements for DTW task 8")
+    p.add_argument("--gripper-open-threshold", type=float, default=defaults.open_threshold)
+    p.add_argument("--gripper-close-threshold", type=float, default=defaults.close_threshold)
+    p.add_argument("--gripper-confirm-frames", type=int, default=defaults.confirm_frames)
+    p.add_argument("--local-pre-steps", type=int, default=defaults.pre_steps)
+    p.add_argument("--local-stable-steps", type=int, default=defaults.stable_steps)
     p.add_argument("--output", type=Path)
     p.add_argument(
         "--log-root",
@@ -64,6 +74,20 @@ def arguments(argv=None):
         help="Print all commands without loading models or writing files",
     )
     args = p.parse_args(argv)
+    args.local_config = None
+    if args.local_success:
+        if args.method != "dtw" or args.tasks != [TASK_ID]:
+            p.error("--local-success requires --method dtw --tasks 8")
+        try:
+            args.local_config = asdict(LocalSuccessConfig(
+                open_threshold=args.gripper_open_threshold,
+                close_threshold=args.gripper_close_threshold,
+                confirm_frames=args.gripper_confirm_frames,
+                pre_steps=args.local_pre_steps,
+                stable_steps=args.local_stable_steps,
+            ))
+        except ValueError as exc:
+            p.error(str(exc))
     if args.method == "vlac" and args.critic_checkpoint is None:
         p.error("--critic-checkpoint is required for vlac")
     if args.save_trajectories and args.method != "vlac":
@@ -78,16 +102,17 @@ def arguments(argv=None):
         p.error("Each GPU argument must be one nonnegative device ID")
     args.openpi_root = args.openpi_root.expanduser().resolve()
     args.checkpoint = args.checkpoint.expanduser().resolve()
+    # Invoking the resolved symlink can bypass the virtual environment on Linux.
     args.policy_python = (
-        (args.policy_python or args.openpi_root / ".venv/bin/python").expanduser().resolve()
+        (args.policy_python or args.openpi_root / ".venv/bin/python").expanduser().absolute()
     )
     args.env_python = (
         (args.env_python or args.openpi_root / "examples/libero/.venv/bin/python")
         .expanduser()
-        .resolve()
+        .absolute()
     )
     if args.critic_python:
-        args.critic_python = args.critic_python.expanduser().resolve()
+        args.critic_python = args.critic_python.expanduser().absolute()
     if args.method == "vlac" and args.critic_python is None:
         p.error("--critic-python is required for vlac")
     if args.critic_checkpoint:
@@ -97,7 +122,8 @@ def arguments(argv=None):
             args.output
             or (VLAC if args.method == "vlac" else EXP)
             / "runs"
-            / (args.method + "_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+            / (("dtw_local_success" if args.local_success else args.method)
+               + "_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
         )
         .expanduser()
         .resolve()
@@ -152,6 +178,7 @@ def build_plan(args):
         LIBERO_EVAL_SEED=str(args.seed),
         LIBERO_MEMORY_VIEWS="base",
         LIBERO_MEMORY_CONFIG=json.dumps(memory if args.method != "baseline" else {}),
+        LIBERO_LOCAL_SUCCESS=json.dumps(args.local_config),
         LIBERO_EVAL_STATES=",".join(map(str, args.states)),
         LIBERO_CONFIG_PATH=str(args.output / "libero_config"),
         PYTHONPATH=str(args.openpi_root / "third_party/libero"),
@@ -212,7 +239,7 @@ def build_plan(args):
                 "--args.task-suite-name=libero_10",
                 "--args.seed=" + str(args.seed),
                 "--args.resize-size=224",
-                "--args.replan-steps=5",
+                "--args.replan-steps=" + str(REPLAN_STEPS),
                 "--args.num-trials-per-task=" + str(len(args.states)),
                 "--args.video-out-path=" + str(directory / "videos"),
             ]
@@ -245,9 +272,12 @@ def build_plan(args):
         method=args.method,
         seed=args.seed,
         tasks=args.tasks,
+        moka_pot_task=(dict(id=TASK_ID, name=TASK_NAME, instruction=TASK_INSTRUCTION)
+                       if TASK_ID in args.tasks else None),
         states=args.states,
         expected_episodes=len(args.tasks) * len(args.states),
         memory_config=memory if args.method != "baseline" else None,
+        local_success_config=args.local_config,
         jobs=jobs,
         critic=critic,
     )
@@ -264,6 +294,7 @@ def public_plan(plan):
         "LIBERO_EVAL_STATES",
         "LIBERO_EVAL_MODE",
         "LIBERO_MEMORY_CONFIG",
+        "LIBERO_LOCAL_SUCCESS",
         "LIBERO_EVAL_SEED",
         "RTS_OPENPI_ROOT",
         "RTS_SAVE_VIDEOS",
@@ -394,6 +425,7 @@ def main(argv=None):
                         stop(client)
                 expected = len(job["tasks"]) * len(args.states)
                 values = check_log(logs / "eval.log", expected)
+                recovery = dict.fromkeys(RECOVERY_COUNTERS, 0)
                 if args.method == "vlac":
                     episodes = json.loads((directory / "episodes.json").read_text())
                     if len(episodes) != expected or [e["env_success"] for e in episodes] != values:
@@ -408,14 +440,17 @@ def main(argv=None):
                         raise RuntimeError(
                             "Memory commit summary differs from environment outcomes"
                         )
+                    recovery = {name: summary[name] for name in RECOVERY_COUNTERS}
                 row = dict(
                     method=args.method,
+                    local_success=args.local_success,
                     tasks=job["tasks"],
                     states=args.states,
                     seed=args.seed,
                     episodes=expected,
                     successes=sum(values),
                     success_rate=sum(values) / expected,
+                    **recovery,
                 )
                 (directory / "result.json").write_text(json.dumps(row, indent=2))
                 completed.append(row)
@@ -426,6 +461,7 @@ def main(argv=None):
         wins = sum(r["successes"] for r in completed)
         result = dict(
             method=args.method,
+            local_success=args.local_success,
             seed=args.seed,
             episodes=total,
             successes=wins,
@@ -434,6 +470,7 @@ def main(argv=None):
             and args.tasks == list(range(10))
             and args.states == list(range(50)),
             jobs=completed,
+            **{name: sum(row[name] for row in completed) for name in RECOVERY_COUNTERS},
         )
         (args.output / "summary.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result, indent=2))

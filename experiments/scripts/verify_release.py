@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import os
 import json
 from pathlib import Path
 import re
@@ -90,7 +91,13 @@ def verify(root=ROOT):
     if checksum.exists():
         for line in checksum.read_text().splitlines():
             digest, rel = line.split("  ", 1)
-            assert hashlib.sha256((root / rel).read_bytes()).hexdigest() == digest, rel
+            path = root / rel
+            data = path.read_bytes()
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != digest and os.name == "nt" and path.suffix not in {".png", ".jpg"}:
+                # Git for Windows can expand tracked LF text to CRLF at checkout.
+                actual = hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+            assert actual == digest, rel
     return {
         "recorded_runs": 3,
         "recorded_episodes": 1500,

@@ -1,5 +1,6 @@
 {
   "before_scripts_sha256": {
     "memory_policy.py": "fd57818527f13aaacf4afe1cbafc777f67302b5f2590890994f2e47aa0d5abf2"
-  }
+  },
+  "local_success_compatible_memory_sha256": "9dd81f65157fbacc0e08cb8ad51e1168471285330af8a800b85a620a87e36122"
 }

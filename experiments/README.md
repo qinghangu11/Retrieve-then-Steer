@@ -89,5 +89,8 @@ alternative locations. Existing output directories are not reused.
 
 Video saving is disabled by default. `--save-videos` enables it.
 
+See the [RTX 5090 experiment guide](local_success_5090.md) for the three-way
+comparison with optional gripper-event admission on the LIBERO-10 moka pot task.
+
 The summary and task-level comparison are stored in `experiments/results_summary.json`
 and `experiments/per_task.csv`.

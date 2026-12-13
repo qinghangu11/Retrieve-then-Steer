@@ -16,6 +16,8 @@ from openpi.models import pi0 as _pi0
 from openpi.policies.policy import Policy
 from openpi.shared import nnx_utils
 
+from local_success import RECOVERY_COUNTERS, REPLAN_STEPS, admitted_records
+
 
 def visual_key(self, observation, image_names, pooling=2, feature_layer='projected', wrist_weight=1.0,
                view_normalize=False):
@@ -202,7 +204,8 @@ def dtw_consistency(actions, similarities, config):
     Confidence uses the standard deviation of retained inconsistency scores.
     """
     count = len(similarities)
-    info = dict(before=count, after=count, removed=0, sigma=0.0, median=0.0)
+    selected = np.arange(count)
+    info = dict(before=count, after=count, removed=0, sigma=0.0, median=0.0, selected=selected)
     if not config['dtw_filter'] or count < 2:
         return actions, similarities, info
     real = np.asarray(actions[..., :7], dtype=np.float32)
@@ -218,14 +221,13 @@ def dtw_consistency(actions, similarities, config):
     distances = np.full((count, count), np.nan, dtype=np.float32)
     distances[left, right] = distances[right, left] = costs[:, -1, -1]
     scores = np.nanmedian(distances, axis=1)
-    selected = np.arange(count)
     if count >= config['dtw_min_candidates']:
         keep = max(1, int(np.ceil(count * (1.0 - config['dtw_drop_fraction']))))
         selected = np.lexsort((-similarities, scores))[:keep]
         # Keep the original similarity order for deterministic aggregation.
         selected = np.sort(selected)
     info.update(after=len(selected), removed=count-len(selected),
-                sigma=float(np.std(scores[selected])), median=float(np.median(scores[selected])))
+                sigma=float(np.std(scores[selected])), median=float(np.median(scores[selected])), selected=selected)
     return actions[selected], similarities[selected], info
 
 
@@ -255,48 +257,51 @@ class SuccessfulMemory:
     def __init__(self, max_size=900, config=None):
         self.max_size = max_size
         self.config = DEFAULT_CONFIG if config is None else config
-        self.keys = self.actions = self.chunk_indices = None
+        self.keys = self.actions = self.chunk_indices = self.recovered = None
 
     def __len__(self):
         return 0 if self.keys is None else len(self.keys)
 
-    def add(self, keys, actions, chunk_indices):
+    def add(self, keys, actions, chunk_indices, *, recovered=False):
         keys = np.asarray(keys, dtype=np.float32)
         keys = keys / (np.linalg.norm(keys, axis=1, keepdims=True) + 1e-8)
         actions = np.asarray(actions, dtype=np.float32)
         chunk_indices = np.asarray(chunk_indices, dtype=np.int32)
+        sources = np.full(len(keys), recovered, dtype=np.bool_)
         if len(self):
             keys = np.concatenate([self.keys, keys])
             actions = np.concatenate([self.actions, actions])
             chunk_indices = np.concatenate([self.chunk_indices, chunk_indices])
+            sources = np.concatenate([self.recovered, sources])
         self.keys = keys[-self.max_size:]
         self.actions = actions[-self.max_size:]
         self.chunk_indices = chunk_indices[-self.max_size:]
+        self.recovered = sources[-self.max_size:]
 
     def retrieve(self, key, chunk_idx, k=10, *, diagnostics=False):
-        keys, actions = self.keys, self.actions
+        keys, actions, recovered = self.keys, self.actions, self.recovered
         scope = 'all'
         if self.config['phase_filter']:
             candidates = np.abs(self.chunk_indices - chunk_idx) <= self.config['phase_window']
             scope = 'all_fallback'
             if int(candidates.sum()) >= self.config['phase_min_candidates']:
-                keys, actions = keys[candidates], actions[candidates]
+                keys, actions, recovered = keys[candidates], actions[candidates], recovered[candidates]
                 scope = 'phase'
         key = np.asarray(key, dtype=np.float32)
         similarities = keys @ (key / (np.linalg.norm(key) + 1e-8))
         k = min(k, len(similarities))
         order = np.argpartition(-similarities, k - 1)[:k]
         order = order[np.argsort(-similarities[order])]
-        keep = similarities[order] >= self.config['threshold']
+        kept = order[similarities[order] >= self.config['threshold']]
         if diagnostics:
-            return actions[order[keep]], similarities[order[keep]], dict(
+            return actions[kept], similarities[kept], dict(
                 max_sim=float(similarities[order[0]]), candidates=len(similarities),
-                top_k=k, scope=scope)
-        return actions[order[keep]], similarities[order[keep]]
+                top_k=k, scope=scope, recovered=recovered[kept])
+        return actions[kept], similarities[kept]
 
 
 class MemoryAdapter:
-    def __init__(self, model, sampler):
+    def __init__(self, model, sampler, *, local_success=False):
         self.model = model
         self.sampler = sampler
         self.encoders = {}
@@ -306,12 +311,15 @@ class MemoryAdapter:
         self.buffer = []
         self.chunk_index = 0
         self.successes = 0
+        self.local_success = local_success
+        self.recovery_counts = dict.fromkeys(RECOVERY_COUNTERS, 0)
         self.config = memory_config()
         self.view_mode = os.environ.get('LIBERO_MEMORY_VIEWS', 'all')
         if self.view_mode not in ('all', 'base'):
             raise ValueError('LIBERO_MEMORY_VIEWS must be all or base.')
         self.inferences = self.retrievals = self.injections = self.episodes = 0
-        parameters = dict(view_mode=self.view_mode, task_local=True, success_only=True,
+        parameters = dict(view_mode=self.view_mode, task_local=True, success_only=not local_success,
+            local_success=local_success,
             max_entries_per_view_set=900, top_k=10, threshold=0.9991, tau=0.05,
             phase_filter=True, phase_window=10, phase_min_candidates=3, min_kept_for_prior=1,
             adaptive_t0=True, t_min=0.75, t0_alpha=1.0, t0_beta=0.05, t0_gamma=2.0,
@@ -320,7 +328,7 @@ class MemoryAdapter:
             feature_encoder='PaliGemma.img/SigLIP', pooling='2x2', similarity='cosine',
             mask_padding=True, action_horizon=model.action_horizon, action_dim=model.action_dim,
             default_sampling_steps=self.config['sampling_steps'], sampling_dt=-1.0/self.config['sampling_steps'],
-            seed=os.environ.get('LIBERO_EVAL_SEED'), image_resize=224, replan_steps=5,
+            seed=os.environ.get('LIBERO_EVAL_SEED'), image_resize=224, replan_steps=REPLAN_STEPS,
             xla_flags=os.environ.get('XLA_FLAGS'), msaa=False)
         parameters.update({name: self.config[name] for name in (
             'top_k', 'threshold', 'tau', 'phase_filter', 'phase_window', 'phase_min_candidates',
@@ -340,7 +348,8 @@ class MemoryAdapter:
         return dict(episodes=self.episodes, successful_episodes=self.successes,
             inferences=self.inferences, retrievals=self.retrievals, injections=self.injections,
             injection_rate=self.injections / self.inferences if self.inferences else 0.0,
-            retrieval_injection_rate=self.injections / self.retrievals if self.retrievals else 0.0)
+            retrieval_injection_rate=self.injections / self.retrievals if self.retrievals else 0.0,
+            **self.recovery_counts)
 
     def begin(self, task_id, state_id):
         task_id, state_id = int(task_id), int(state_id)
@@ -353,25 +362,30 @@ class MemoryAdapter:
         self.buffer = []
         self.chunk_index = 0
 
-    def finish(self, task_id, state_id, success):
+    def finish(self, task_id, state_id, success, metadata=None):
         if self.episode != (int(task_id), int(state_id)):
             raise ValueError('Episode completion does not match the active task/state.')
-        if success:
-            for views in {record[0] for record in self.buffer}:
-                records = [record for record in self.buffer if record[0] == views]
-                memory = self.memories.setdefault(views, SuccessfulMemory(self.config['max_entries'], self.config))
-                memory.add(np.stack([record[1] for record in records]),
-                           np.stack([record[2] for record in records]),
-                           [record[3] for record in records])
-            self.successes += 1
+        admitted = admitted_records(self.buffer, success, self.local_success, metadata, self.chunk_index)
+        for views in {record[0] for record in admitted}:
+            records = [record for record in admitted if record[0] == views]
+            memory = self.memories.setdefault(views, SuccessfulMemory(self.config['max_entries'], self.config))
+            memory.add(np.stack([record[1] for record in records]),
+                       np.stack([record[2] for record in records]),
+                       [record[3] for record in records], recovered=not success)
+        recovered = 0 if success else len(admitted)
+        self.recovery_counts['recovered_entries'] += recovered
+        self.successes += int(bool(success))
         entries = sum(len(memory) for memory in self.memories.values())
-        logging.info('[memory] task=%s state=%s success=%s successful_episodes=%d entries=%d',
-                     task_id, state_id, bool(success), self.successes, entries)
+        logging.info('[memory] task=%s state=%s success=%s successful_episodes=%d entries=%d '
+                     'committed=%d recovered=%d recovered_chunks=%s', task_id, state_id,
+                     bool(success), self.successes, entries, len(admitted), recovered,
+                     [record[3] for record in admitted] if recovered else [])
         self.buffer = []
         self.episode = None
         self.episodes += 1
         logging.info('[memory] summary: %s', json.dumps(self.summary(), sort_keys=True))
-        return dict(ok=True, successful_episodes=self.successes, memory_entries=entries)
+        return dict(ok=True, successful_episodes=self.successes, memory_entries=entries,
+                    recovered_entries=recovered)
 
     def sample(self, rng, observation, **kwargs):
         if self.episode is None:
@@ -384,6 +398,7 @@ class MemoryAdapter:
         key = None
         max_sim = sim_mean = 'NA'
         candidate_count = kept_count = memory_entries = 0
+        recovered_pre_dtw = recovered_post_dtw = recovered_in_prior = 0
         scope = 'none'
         injected = False
         actual_t0 = 1.0
@@ -412,6 +427,8 @@ class MemoryAdapter:
                 max_sim = '%.9f' % details['max_sim']
                 candidate_count, scope = details['candidates'], details['scope']
                 actions, similarities, dtw_info = dtw_consistency(actions, similarities, self.config)
+                recovered_pre_dtw = int(details['recovered'].sum())
+                recovered_post_dtw = int(details['recovered'][dtw_info['selected']].sum())
                 kept_count = len(similarities)
                 reason = 'below_threshold'
                 if len(similarities):
@@ -434,17 +451,24 @@ class MemoryAdapter:
                         injected = True
                         reason = 'injected'
                         self.injections += 1
+                        recovered_in_prior = recovered_post_dtw
+        self.recovery_counts['recovered_pre_dtw'] += recovered_pre_dtw
+        self.recovery_counts['recovered_post_dtw'] += recovered_post_dtw
+        self.recovery_counts['recovered_in_prior'] += recovered_in_prior
+        self.recovery_counts['priors_with_recovered'] += int(recovered_in_prior > 0)
         self.inferences += 1
         logging.info('[memory] retrieval: task=%d state=%d chunk=%d memory_entries=%d '
                      'scope=%s candidates=%d max_sim=%s kept=%d sim_mean=%s '
                      'injected=%s t0=%.6f prior_weight=%.6f reason=%s '
                      'dtw_enabled=%s gated=%d dtw_kept=%d dtw_removed=%d '
-                     'dtw_sigma=%.6f dtw_median=%.6f confidence=%s',
+                     'dtw_sigma=%.6f dtw_median=%.6f confidence=%s '
+                     'recovered_pre_dtw=%d recovered_post_dtw=%d recovered_in_prior=%d',
                      *self.episode, self.chunk_index, memory_entries, scope, candidate_count,
                      max_sim, kept_count, sim_mean, injected, actual_t0,
                      1.0 - actual_t0 if injected else 0.0, reason,
                      self.config['dtw_filter'], dtw_info['before'], dtw_info['after'],
-                     dtw_info['removed'], dtw_info['sigma'], dtw_info['median'], confidence)
+                     dtw_info['removed'], dtw_info['sigma'], dtw_info['median'], confidence,
+                     recovered_pre_dtw, recovered_post_dtw, recovered_in_prior)
         result = self.sampler(rng, observation, **kwargs)
         if key is not None:
             self.buffer.append((views, key, np.asarray(result[0], dtype=np.float32), self.chunk_index))
@@ -452,7 +476,7 @@ class MemoryAdapter:
         return result
 
 
-def enable_memory():
+def enable_memory(*, local_success=False):
     """Install only in the memory server process; official files and baseline modes stay intact."""
     _pi0.Pi0.sample_actions = sample_actions
     original_init = Policy.__init__
@@ -461,7 +485,7 @@ def enable_memory():
         original_init(self, *args, **kwargs)
         if self._is_pytorch_model or not isinstance(self._model, _pi0.Pi0):
             raise ValueError('Memory mode requires a JAX pi0/pi05 checkpoint.')
-        self._memory = MemoryAdapter(self._model, self._sample_actions)
+        self._memory = MemoryAdapter(self._model, self._sample_actions, local_success=local_success)
         self._sample_actions = self._memory.sample
 
     Policy.__init__ = init

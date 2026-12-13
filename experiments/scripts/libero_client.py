@@ -1,5 +1,8 @@
 # Release adaptation: portable paths and optional media I/O; scientific method unchanged.
-"""Select original task/state IDs and optionally apply deterministic environment fixes."""
+"""Select task/state IDs and optionally trace local placements in the simulator."""
+from dataclasses import asdict
+import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -10,9 +13,15 @@ from rts_paths import OPENPI, configure_video_saving
 import numpy as np
 from libero.libero import benchmark
 
+from local_success import EpisodeTrace, LocalSuccessConfig, ON_GOALS, TASK_ID, TASK_NAME, sample_frame
+
 configure_video_saving()
 
 MODE = os.environ['LIBERO_EVAL_MODE']
+LOCAL_CONFIG = json.loads(os.environ.get('LIBERO_LOCAL_SUCCESS', 'null'))
+LOCAL_CONFIG = LocalSuccessConfig(**LOCAL_CONFIG) if LOCAL_CONFIG is not None else None
+if LOCAL_CONFIG is not None and MODE != 'memory':
+    raise ValueError('Local success requires memory mode')
 SEED = int(os.environ['LIBERO_EVAL_SEED'])
 TASKS = [int(value) for value in os.environ['LIBERO_EVAL_TASKS'].split(',')]
 STATES = [int(value) for value in os.environ['LIBERO_EVAL_STATES'].split(',')]
@@ -30,7 +39,12 @@ class SelectedSuite:
     def get_task(self, selected_id):
         global active_task
         active_task = TASKS[selected_id]
-        return self.original.get_task(active_task)
+        task = self.original.get_task(active_task)
+        logging.info('[libero] task_id=%d task_name=%s instruction=%s bddl=%s',
+                     active_task, task.name, task.language, task.bddl_file)
+        if LOCAL_CONFIG is not None and (active_task != TASK_ID or task.name != TASK_NAME):
+            raise ValueError('Local success requires the LIBERO-10 moka pot task at ID 8')
+        return task
 
     def get_task_init_states(self, selected_id):
         states = self.original.get_task_init_states(TASKS[selected_id])
@@ -82,6 +96,7 @@ if MODE in ('stable', 'memory'):
         self._stable_first_call = True
         if MODE == 'memory':
             self._memory_done = False
+            self._local_trace = None
         current_env = self
         return result
 
@@ -93,7 +108,13 @@ if MODE in ('stable', 'memory'):
             memory_client = self
         env = current_env
         metadata = [SEED, env._stable_task, env._stable_state, env._stable_first_call]
+        if LOCAL_CONFIG is not None and env._stable_first_call:
+            # The official evaluator packs both gripper qpos values last. At the
+            # first inference its observation already includes all dummy steps.
+            env._local_trace = EpisodeTrace(sample_frame(env.env, obs['observation/state'][-2:]))
         result = original_infer(self, dict(obs, _episode_key=metadata))
+        if LOCAL_CONFIG is not None:
+            env._local_trace.start_chunk(len(result['actions']))
         env._stable_first_call = False
         return result
 
@@ -111,15 +132,33 @@ if MODE in ('stable', 'memory'):
         def step(self, action):
             result = original_step(self, action)
             self._memory_done = bool(result[2])
+            if getattr(self, '_local_trace', None) is not None:
+                self._local_trace.step(sample_frame(self.env, result[0]['robot0_gripper_qpos']))
             return result
 
         def write_video(path, *args, **kwargs):
-            result = original_write_video(path, *args, **kwargs)
             env = current_env
+            trace = getattr(env, '_local_trace', None)
+            if trace is not None:
+                path = Path(path)
+                path = path.with_name(f'{path.stem}_state_{env._stable_state:02d}{path.suffix}')
+            result = original_write_video(path, *args, **kwargs)
             if memory_client is not None and env is not None:
                 # Official evaluator saves one video after each episode, including the last one.
-                memory_client.infer({'_episode_end': [env._stable_task, env._stable_state,
-                                                      bool(getattr(env, '_memory_done', False))]})
+                success = bool(getattr(env, '_memory_done', False))
+                message = {'_episode_end': [env._stable_task, env._stable_state, success]}
+                if trace is not None:
+                    metadata, events, segments = trace.finish(LOCAL_CONFIG)
+                    message['_local_success'] = metadata
+                    logging.info('[local_success] rollout: %s', json.dumps(dict(
+                        task_id=env._stable_task, state_id=env._stable_state, env_success=success,
+                        executed_steps=metadata['executed_steps'],
+                        config=asdict(LOCAL_CONFIG), objects=[goal[1] for goal in ON_GOALS],
+                        frames=[asdict(frame) for frame in trace.frames],
+                        gripper_events=[asdict(event) for event in events], segments=segments,
+                        executed_prefixes=trace.prefixes, predicted_chunk_lengths=trace.predicted_lengths,
+                    )))
+                memory_client.infer(message)
             return result
 
         ControlEnv.step = step

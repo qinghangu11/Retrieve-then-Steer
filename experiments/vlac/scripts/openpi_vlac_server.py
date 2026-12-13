@@ -18,8 +18,10 @@ from memory_policy import enable_memory
 from vlac_progress import prepare_commit
 
 manifest = json.loads((ROOT/'configs/install_manifest.json').read_text())
-method_sha = hashlib.sha256((EXP/'scripts/memory_policy.py').read_bytes()).hexdigest()
-if method_sha != manifest['before_scripts_sha256']['memory_policy.py']:
+method_source = (EXP/'scripts/memory_policy.py').read_text(encoding='utf-8')
+method_sha = hashlib.sha256(method_source.encode('utf-8')).hexdigest()
+if method_sha not in {manifest['before_scripts_sha256']['memory_policy.py'],
+                      manifest.get('local_success_compatible_memory_sha256')}:
     raise RuntimeError('Frozen memory method changed; refuse mixed-version evaluation')
 enable_memory()
 original_infer = Policy.infer
