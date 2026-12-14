@@ -12,7 +12,10 @@ import subprocess
 import time
 import urllib.request
 
-from local_success import LocalSuccessConfig, RECOVERY_COUNTERS, REPLAN_STEPS, TASK_ID, TASK_INSTRUCTION, TASK_NAME
+from local_success import (
+    LocalSuccessConfig, PLACEMENT_TASKS, RECOVERY_COUNTERS, REPLAN_STEPS,
+    TASK_ID, TASK_INSTRUCTION, TASK_NAME,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 EXP = ROOT / "experiments"
@@ -50,12 +53,16 @@ def arguments(argv=None):
     p.add_argument("--tasks", type=lambda v: ids(v, 10), default=list(range(10)))
     p.add_argument("--states", type=lambda v: ids(v, 50), default=list(range(50)))
     defaults = LocalSuccessConfig()
-    p.add_argument("--local-success", action="store_true", help="Recover validated placements for DTW task 8")
+    p.add_argument("--local-success", action="store_true", help="Recover validated placements for DTW task 0 or 8")
+    p.add_argument("--trace-local-placements", action="store_true",
+                   help="Record placement traces for DTW without enabling recovery")
     p.add_argument("--gripper-open-threshold", type=float, default=defaults.open_threshold)
     p.add_argument("--gripper-close-threshold", type=float, default=defaults.close_threshold)
     p.add_argument("--gripper-confirm-frames", type=int, default=defaults.confirm_frames)
     p.add_argument("--local-pre-steps", type=int, default=defaults.pre_steps)
     p.add_argument("--local-stable-steps", type=int, default=defaults.stable_steps)
+    p.add_argument("--local-max-placement-delay", type=int,
+                   help="Maximum steps from first placement predicate satisfaction to stable confirmation")
     p.add_argument("--output", type=Path)
     p.add_argument(
         "--log-root",
@@ -75,17 +82,25 @@ def arguments(argv=None):
     )
     args = p.parse_args(argv)
     args.local_config = None
-    if args.local_success:
-        if args.method != "dtw" or args.tasks != [TASK_ID]:
-            p.error("--local-success requires --method dtw --tasks 8")
+    args.trace_config = None
+    if args.local_max_placement_delay is not None and not args.local_success:
+        p.error("--local-max-placement-delay requires --local-success")
+    if args.local_success or args.trace_local_placements:
+        if args.method != "dtw" or len(args.tasks) != 1 or args.tasks[0] not in PLACEMENT_TASKS:
+            p.error("Placement recovery and tracing require --method dtw with a single task (0 or 8)")
         try:
-            args.local_config = asdict(LocalSuccessConfig(
+            config = asdict(LocalSuccessConfig(
                 open_threshold=args.gripper_open_threshold,
                 close_threshold=args.gripper_close_threshold,
                 confirm_frames=args.gripper_confirm_frames,
                 pre_steps=args.local_pre_steps,
                 stable_steps=args.local_stable_steps,
+                max_placement_delay=args.local_max_placement_delay,
             ))
+            if args.local_success:
+                args.local_config = config
+            if args.trace_local_placements:
+                args.trace_config = config
         except ValueError as exc:
             p.error(str(exc))
     if args.method == "vlac" and args.critic_checkpoint is None:
@@ -167,7 +182,7 @@ def build_plan(args):
         PYOPENGL_PLATFORM="egl",
         PYTHONUNBUFFERED="1",
         XLA_PYTHON_CLIENT_PREALLOCATE="false",
-        XLA_PYTHON_CLIENT_MEM_FRACTION="0.22",
+        XLA_PYTHON_CLIENT_MEM_FRACTION=os.environ.get("RTS_JAX_MEM_FRACTION", "0.22"),
         XLA_FLAGS="--xla_gpu_autotune_level=0",
         PYTHONHASHSEED="0",
         OPENBLAS_NUM_THREADS="1",
@@ -179,6 +194,7 @@ def build_plan(args):
         LIBERO_MEMORY_VIEWS="base",
         LIBERO_MEMORY_CONFIG=json.dumps(memory if args.method != "baseline" else {}),
         LIBERO_LOCAL_SUCCESS=json.dumps(args.local_config),
+        LIBERO_LOCAL_TRACE=json.dumps(args.trace_config),
         LIBERO_EVAL_STATES=",".join(map(str, args.states)),
         LIBERO_CONFIG_PATH=str(args.output / "libero_config"),
         PYTHONPATH=str(args.openpi_root / "third_party/libero"),
@@ -278,6 +294,7 @@ def build_plan(args):
         expected_episodes=len(args.tasks) * len(args.states),
         memory_config=memory if args.method != "baseline" else None,
         local_success_config=args.local_config,
+        placement_trace_config=args.trace_config,
         jobs=jobs,
         critic=critic,
     )
@@ -295,6 +312,7 @@ def public_plan(plan):
         "LIBERO_EVAL_MODE",
         "LIBERO_MEMORY_CONFIG",
         "LIBERO_LOCAL_SUCCESS",
+        "LIBERO_LOCAL_TRACE",
         "LIBERO_EVAL_SEED",
         "RTS_OPENPI_ROOT",
         "RTS_SAVE_VIDEOS",

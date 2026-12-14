@@ -106,6 +106,27 @@ class EventTests(unittest.TestCase):
         self.assertEqual(observed, local.Frame((0.03, -0.03), (True, False), (False, True)))
         self.assertEqual(observed.aperture, 0.06)
 
+    def test_task_zero_uses_basket_containment_in_configured_order(self):
+        goals = local.PLACEMENT_TASKS[0].goals
+        predicates = []
+
+        def evaluate(goal):
+            predicates.append(goal)
+            return goal == goals[1]
+
+        env = SimpleNamespace(
+            parsed_problem={"goal_state": [list(goal) for goal in reversed(goals)]},
+            robots=[SimpleNamespace(gripper="panda")],
+            _eval_predicate=evaluate, get_object=lambda name: name,
+            _check_grasp=lambda gripper, obj: obj == "alphabet_soup_1",
+        )
+        self.assertEqual(local.sample_frame(env, (0.03, -0.03), goals),
+                         local.Frame((0.03, -0.03), (False, True), (True, False)))
+        self.assertEqual(predicates, list(goals))
+        env.parsed_problem["goal_state"][0][0] = "on"
+        with self.assertRaisesRegex(ValueError, "Unexpected BDDL"):
+            local.sample_frame(env, (0.03, -0.03), goals)
+
 
 class AdmissionTests(unittest.TestCase):
     def setUp(self):
@@ -136,6 +157,52 @@ class AdmissionTests(unittest.TestCase):
         for local_success in (False, True):
             self.assertIs(local.admitted_records(self.buffer, True, local_success, self.metadata, 5), self.buffer)
 
+    def test_delay_filter_off_inclusive_limit_and_success_bypass(self):
+        segment = self.metadata["segments"][0]
+        delay = segment["confirmed_step"] - segment["first_on_step"]
+        for threshold, expected in ((None, [1, 2]), (delay, [1, 2]), (delay - 1, [])):
+            decisions = []
+            kept = local.admitted_records(self.buffer, False, True, self.metadata, 5,
+                                          max_placement_delay=threshold, decisions=decisions)
+            self.assertEqual([record[3] for record in kept], expected)
+            self.assertEqual(decisions[0]["delay"], delay)
+            self.assertEqual(decisions[0]["kept_chunks"], len(expected))
+            self.assertEqual(decisions[0]["rejected_chunks"], 2 - len(expected))
+        self.assertIs(local.admitted_records(self.buffer, True, True, None, 5,
+                                             max_placement_delay=0), self.buffer)
+
+    def test_delay_filter_treats_each_segment_independently(self):
+        segments = [
+            dict(object_id="moka_pot_1", interval=[1, 10], first_on_step=3, confirmed_step=10),
+            dict(object_id="moka_pot_2", interval=[11, 20], first_on_step=18, confirmed_step=20),
+        ]
+        self.metadata.update(segments=segments, intervals=[segment["interval"] for segment in segments])
+        decisions = []
+        kept = local.admitted_records(self.buffer, False, True, self.metadata, 5,
+                                      max_placement_delay=3, decisions=decisions)
+        self.assertEqual([record[3] for record in kept], [2, 3])
+        self.assertEqual([decision["keep"] for decision in decisions], [False, True])
+
+    def test_missing_timing_rejects_only_when_enabled(self):
+        del self.metadata["segments"][0]["first_on_step"]
+        decisions = []
+        kept = local.admitted_records(self.buffer, False, True, self.metadata, 5,
+                                      max_placement_delay=30, decisions=decisions)
+        self.assertEqual(kept, [])
+        self.assertEqual(decisions[0]["reason"], "missing_fields:first_on_step")
+        self.assertEqual(len(local.admitted_records(self.buffer, False, True, self.metadata, 5)), 2)
+
+    def test_task_zero_failure_admits_and_filters_using_its_object_id(self):
+        goals = local.PLACEMENT_TASKS[0].goals
+        metadata, _, segments = rollout().finish(CONFIG, goals)
+        self.assertEqual(segments[0]["object_id"], "tomato_sauce_1")
+        delay = segments[0]["confirmed_step"] - segments[0]["first_on_step"]
+        for limit, count in ((None, 2), (delay, 2), (delay - 1, 0)):
+            kept = local.admitted_records(self.buffer, False, True, metadata, 5,
+                                          max_placement_delay=limit, goals=goals)
+            self.assertEqual(len(kept), count)
+        self.assertEqual(local.admitted_records(self.buffer, False, False, metadata, 5, goals=goals), [])
+
 
 def load_hooks(script, names, namespace):
     path = SCRIPTS / script
@@ -160,15 +227,17 @@ class ProtocolTests(unittest.TestCase):
         def step(env, action):
             return ({"robot0_gripper_qpos": env.env.frame.qpos}, 0, False, {})
 
-        def sample_frame(env, qpos):
+        def sample_frame(env, qpos, goals):
             self.assertEqual(qpos, env.frame.qpos)
+            self.assertEqual(goals, local.ON_GOALS)
             return env.frame
 
         client = dict(
-            MODE="memory", SEED=7, STATES=[12], LOCAL_CONFIG=CONFIG, EpisodeTrace=local.EpisodeTrace,
+            MODE="memory", SEED=7, STATES=[12], LOCAL_CONFIG=CONFIG, TRACE_CONFIG=CONFIG,
+            PLACEMENT_GOALS=local.ON_GOALS, EpisodeTrace=local.EpisodeTrace,
             current_env=None, memory_client=None, original_infer=infer, original_step=step,
             original_set_state=lambda env, state: None, original_write_video=lambda *a, **k: None,
-            sample_frame=sample_frame, Path=Path, logging=logging, json=json, asdict=asdict, ON_GOALS=local.ON_GOALS,
+            sample_frame=sample_frame, Path=Path, logging=logging, json=json, asdict=asdict,
         )
         load_hooks("libero_client.py", {"set_state", "infer", "step", "write_video"}, client)
         env = SimpleNamespace(_stable_episode_order=-1, _stable_task=8, env=SimpleNamespace(frame=expected.frames[0]))
@@ -185,6 +254,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(commits)
         client["write_video"]("rollout.mp4", [])
         self.assertEqual(commits, [(8, 12, False, expected.finish(CONFIG)[0])])
+        client["LOCAL_CONFIG"] = None
+        client["write_video"]("rollout.mp4", [])
+        self.assertEqual(commits[-1], (8, 12, False, None))
         server["infer"](policy, {"_episode_end": [8, 13, True]})
         self.assertEqual(commits[-1], (8, 13, True, None))
 
@@ -218,10 +290,18 @@ class MemoryTests(unittest.TestCase):
         with patch.dict(os.environ, LIBERO_MEMORY_CONFIG=json.dumps(self.config), LIBERO_MEMORY_VIEWS="base"):
             self.memory = self.ns["MemoryAdapter"](checkpoint_shape, sampler, local_success=True)
 
-    def cache(self, state):
-        self.memory.begin(8, state)
+    def cache(self, state, task=8):
+        self.memory.begin(task, state)
         self.memory.buffer[:] = [(self.view, [1, 0], self.np.full((10, 32), i), i) for i in range(5)]
         self.memory.chunk_index = 5
+
+    def test_task_zero_memory_commit_uses_registered_goal_objects(self):
+        self.memory.max_placement_delay = 7
+        self.cache(0, task=0)
+        metadata, _, _ = rollout().finish(CONFIG, local.PLACEMENT_TASKS[0].goals)
+        result = self.memory.finish(0, 0, False, metadata)
+        self.assertEqual(result["recovered_entries"], 2)
+        self.assertEqual(self.memory.memories[self.view].chunk_indices.tolist(), [1, 2])
 
     def test_partial_failure_commits_only_two_full_predictions_after_episode(self):
         self.cache(0)
@@ -281,6 +361,12 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("(:language " + local.TASK_INSTRUCTION + ")", bddl)
         for goal in local.ON_GOALS:
             self.assertIn("(" + " ".join(goal) + ")", bddl.split("(:goal", 1)[1])
+        basket = local.PLACEMENT_TASKS[0]
+        self.assertEqual(task_map["libero_10"][orders[0][0]], basket.name)
+        bddl = (base / "bddl_files/libero_10" / (basket.name + ".bddl")).read_text().lower()
+        self.assertIn("(:language " + basket.instruction + ")", bddl)
+        for goal in basket.goals:
+            self.assertIn("(" + " ".join(goal) + ")", bddl.split("(:goal", 1)[1])
         config = (ROOT / "openpi/src/openpi/training/config.py").read_text().split('name="pi05_libero"', 1)[1]
         self.assertIn("action_horizon=10", config.split("data=", 1)[0])
 
@@ -297,9 +383,21 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("--args.replan-steps=5", local_plan["jobs"][0]["client"])
         self.assertEqual(dtw["jobs"][0]["env"]["LIBERO_LOCAL_SUCCESS"], "null")
         for extra in (["--method", "baseline", "--local-success"],
-                      ["--method", "dtw", "--local-success", "--gripper-close-threshold", "0.078"]):
+                      ["--method", "dtw", "--local-success", "--gripper-close-threshold", "0.078"],
+                      ["--method", "dtw", "--local-max-placement-delay", "30"],
+                      ["--method", "dtw", "--local-success", "--local-max-placement-delay", "-1"]):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 run_libero.arguments(common + extra)
+        filtered = run_libero.arguments(common + ["--method", "dtw", "--local-success",
+                                                   "--local-max-placement-delay", "30"])
+        self.assertEqual(filtered.local_config["max_placement_delay"], 30)
+
+    def test_task_zero_trace_does_not_enable_admission(self):
+        args = run_libero.arguments(
+            ["--checkpoint", "missing", "--method", "dtw", "--tasks", "0", "--trace-local-placements"])
+        plan = run_libero.public_plan(run_libero.build_plan(args))
+        self.assertEqual(plan["jobs"][0]["env"]["LIBERO_LOCAL_SUCCESS"], "null")
+        self.assertIsNotNone(plan["placement_trace_config"])
 
     def test_virtual_environment_symlink_is_used_as_given(self):
         link = ROOT / "test-venv/bin/python"

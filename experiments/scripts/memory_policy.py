@@ -16,7 +16,11 @@ from openpi.models import pi0 as _pi0
 from openpi.policies.policy import Policy
 from openpi.shared import nnx_utils
 
-from local_success import RECOVERY_COUNTERS, REPLAN_STEPS, admitted_records
+diag = None
+if os.environ.get("RTS_DIAG"):
+    import moka_diagnostics as diag
+
+from local_success import ON_GOALS, PLACEMENT_TASKS, RECOVERY_COUNTERS, REPLAN_STEPS, admitted_records
 
 
 def visual_key(self, observation, image_names, pooling=2, feature_layer='projected', wrist_weight=1.0,
@@ -289,10 +293,15 @@ class SuccessfulMemory:
                 scope = 'phase'
         key = np.asarray(key, dtype=np.float32)
         similarities = keys @ (key / (np.linalg.norm(key) + 1e-8))
+        tracing = diag and getattr(self, "trace_query", False)
+        if tracing and diag.SOURCE:
+            diag.mask(self, similarities)
         k = min(k, len(similarities))
         order = np.argpartition(-similarities, k - 1)[:k]
         order = order[np.argsort(-similarities[order])]
         kept = order[similarities[order] >= self.config['threshold']]
+        if tracing:
+            diag.ranked(self, similarities, order, kept)
         if diagnostics:
             return actions[kept], similarities[kept], dict(
                 max_sim=float(similarities[order[0]]), candidates=len(similarities),
@@ -301,7 +310,7 @@ class SuccessfulMemory:
 
 
 class MemoryAdapter:
-    def __init__(self, model, sampler, *, local_success=False):
+    def __init__(self, model, sampler, *, local_success=False, max_placement_delay=None):
         self.model = model
         self.sampler = sampler
         self.encoders = {}
@@ -312,6 +321,7 @@ class MemoryAdapter:
         self.chunk_index = 0
         self.successes = 0
         self.local_success = local_success
+        self.max_placement_delay = max_placement_delay
         self.recovery_counts = dict.fromkeys(RECOVERY_COUNTERS, 0)
         self.config = memory_config()
         self.view_mode = os.environ.get('LIBERO_MEMORY_VIEWS', 'all')
@@ -362,16 +372,32 @@ class MemoryAdapter:
         self.buffer = []
         self.chunk_index = 0
 
+        if diag:
+            diag.begin(self, SuccessfulMemory)
+
     def finish(self, task_id, state_id, success, metadata=None):
         if self.episode != (int(task_id), int(state_id)):
             raise ValueError('Episode completion does not match the active task/state.')
-        admitted = admitted_records(self.buffer, success, self.local_success, metadata, self.chunk_index)
+        decisions = []
+        admitted = admitted_records(
+            self.buffer, success, self.local_success, metadata, self.chunk_index,
+            max_placement_delay=self.max_placement_delay, decisions=decisions,
+            goals=PLACEMENT_TASKS[int(task_id)].goals if self.local_success else ON_GOALS,
+        )
+        if not success and self.local_success and metadata is None and self.max_placement_delay is not None:
+            logging.warning('[local_success] task=%s state=%s missing episode placement metadata',
+                            task_id, state_id)
+        for decision in decisions:
+            logging.info('[local_success] admission: %s', json.dumps(
+                dict(task_id=task_id, state_id=state_id, **decision)))
         for views in {record[0] for record in admitted}:
             records = [record for record in admitted if record[0] == views]
             memory = self.memories.setdefault(views, SuccessfulMemory(self.config['max_entries'], self.config))
             memory.add(np.stack([record[1] for record in records]),
                        np.stack([record[2] for record in records]),
                        [record[3] for record in records], recovered=not success)
+            if diag:
+                diag.commit(memory, len(records), state_id)
         recovered = 0 if success else len(admitted)
         self.recovery_counts['recovered_entries'] += recovered
         self.successes += int(bool(success))
@@ -422,6 +448,8 @@ class MemoryAdapter:
             memory_entries = len(memory) if memory is not None else 0
             reason = 'empty_memory' if not memory_entries else 'external_noise'
             if memory is not None and len(memory) and kwargs.get('noise') is None:
+                if diag:
+                    diag.before(self, memory, views, rng, key)
                 actions, similarities, details = memory.retrieve(key, self.chunk_index, self.config['top_k'], diagnostics=True)
                 self.retrievals += 1
                 max_sim = '%.9f' % details['max_sim']
@@ -469,6 +497,9 @@ class MemoryAdapter:
                      self.config['dtw_filter'], dtw_info['before'], dtw_info['after'],
                      dtw_info['removed'], dtw_info['sigma'], dtw_info['median'], confidence,
                      recovered_pre_dtw, recovered_post_dtw, recovered_in_prior)
+        if diag and key is not None and getattr(memory, "trace_query", False):
+            diag.report(memory, self.episode[1], dtw_info['selected'],
+                        weights / weights.sum() if injected else [], 1 - actual_t0)
         result = self.sampler(rng, observation, **kwargs)
         if key is not None:
             self.buffer.append((views, key, np.asarray(result[0], dtype=np.float32), self.chunk_index))
@@ -476,7 +507,7 @@ class MemoryAdapter:
         return result
 
 
-def enable_memory(*, local_success=False):
+def enable_memory(*, local_success=False, max_placement_delay=None):
     """Install only in the memory server process; official files and baseline modes stay intact."""
     _pi0.Pi0.sample_actions = sample_actions
     original_init = Policy.__init__
@@ -485,7 +516,8 @@ def enable_memory(*, local_success=False):
         original_init(self, *args, **kwargs)
         if self._is_pytorch_model or not isinstance(self._model, _pi0.Pi0):
             raise ValueError('Memory mode requires a JAX pi0/pi05 checkpoint.')
-        self._memory = MemoryAdapter(self._model, self._sample_actions, local_success=local_success)
+        self._memory = MemoryAdapter(self._model, self._sample_actions, local_success=local_success,
+                                     max_placement_delay=max_placement_delay)
         self._sample_actions = self._memory.sample
 
     Policy.__init__ = init

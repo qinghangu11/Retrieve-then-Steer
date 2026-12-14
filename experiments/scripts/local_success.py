@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import math
+from typing import Optional
 
 
 TASK_ID = 8
@@ -11,6 +12,24 @@ ON_GOALS = (
     ("on", "moka_pot_1", "flat_stove_1_cook_region"),
     ("on", "moka_pot_2", "flat_stove_1_cook_region"),
 )
+
+
+@dataclass(frozen=True)
+class PlacementTask:
+    name: str
+    instruction: str
+    goals: tuple
+
+
+PLACEMENT_TASKS = {
+    TASK_ID: PlacementTask(TASK_NAME, TASK_INSTRUCTION, ON_GOALS),
+    0: PlacementTask(
+        "LIVING_ROOM_SCENE2_put_both_the_alphabet_soup_and_the_tomato_sauce_in_the_basket",
+        "put both the alphabet soup and the tomato sauce in the basket",
+        (("in", "alphabet_soup_1", "basket_1_contain_region"),
+         ("in", "tomato_sauce_1", "basket_1_contain_region")),
+    ),
+}
 REPLAN_STEPS = 5
 RECOVERY_COUNTERS = (
     "recovered_entries",
@@ -28,6 +47,7 @@ class LocalSuccessConfig:
     confirm_frames: int = 3
     pre_steps: int = 10
     stable_steps: int = 5
+    max_placement_delay: Optional[int] = None
 
     def __post_init__(self):
         if not 0 <= self.close_threshold < self.open_threshold <= 0.08:
@@ -35,6 +55,9 @@ class LocalSuccessConfig:
         lengths = (self.confirm_frames, self.stable_steps, self.pre_steps)
         if any(type(length) is not int for length in lengths) or min(lengths[:2]) < 1 or self.pre_steps < 0:
             raise ValueError("Confirmation and stability lengths must be positive; pre-steps must be nonnegative")
+        delay = self.max_placement_delay
+        if delay is not None and (type(delay) is not int or delay < 0):
+            raise ValueError("Maximum placement delay must be a nonnegative number of steps")
 
 
 @dataclass(frozen=True)
@@ -75,7 +98,7 @@ def gripper_events(frames, config):
         state = observed
 
 
-def placement_segments(frames, events, config):
+def placement_segments(frames, events, config, goals=ON_GOALS):
     """Return inclusive 1-based action intervals ending at stable placement."""
     segments = []
     previous_end = 0
@@ -87,8 +110,8 @@ def placement_segments(frames, events, config):
         initial_on = frames[start - 1].on
         # Do not use the next grasp to complete verification of this release.
         stop = events[i + 2].step if i + 2 < len(events) else len(frames)
-        grasp_runs = [0] * len(ON_GOALS)
-        grasp_steps = [None] * len(ON_GOALS)
+        grasp_runs = [0] * len(goals)
+        grasp_steps = [None] * len(goals)
         for step in range(close.step, release.step):
             for obj, grasped in enumerate(frames[step].grasped):
                 grasp_runs[obj] = grasp_runs[obj] + 1 if grasped else 0
@@ -97,7 +120,7 @@ def placement_segments(frames, events, config):
         eligible = [obj for obj, grasp_step in enumerate(grasp_steps)
                     if grasp_step is not None and not initial_on[obj] and obj not in confirmed_objects]
         previous_end = release.confirmed_step
-        runs = [0] * len(ON_GOALS)
+        runs = [0] * len(goals)
         for step in range(release.step + 1, stop):
             frame = frames[step]
             for obj in eligible:
@@ -109,8 +132,8 @@ def placement_segments(frames, events, config):
             confirmed_objects.add(placed)
             previous_end = step
             segments.append(dict(
-                object_id=ON_GOALS[placed][1],
-                initial_on={goal[1]: on for goal, on in zip(ON_GOALS, initial_on)},
+                object_id=goals[placed][1],
+                initial_on={goal[1]: on for goal, on in zip(goals, initial_on)},
                 close_step=close.step,
                 release_step=release.step,
                 grasp_confirmed_step=grasp_steps[placed],
@@ -140,29 +163,48 @@ class EpisodeTrace:
         self.prefixes[-1][1] = len(self.frames)
         self.frames.append(frame)
 
-    def finish(self, config):
+    def finish(self, config, goals=ON_GOALS):
         events = list(gripper_events(self.frames, config))
-        segments = placement_segments(self.frames, events, config)
+        segments = placement_segments(self.frames, events, config, goals)
         metadata = dict(executed_steps=len(self.frames) - 1, prefixes=self.prefixes,
-                        intervals=[segment["interval"] for segment in segments])
+                        intervals=[segment["interval"] for segment in segments], segments=segments)
         return metadata, events, segments
 
 
-def sample_frame(env, qpos):
+def sample_frame(env, qpos, goals=ON_GOALS):
     """Read the BDDL goals and robosuite's bilateral finger contacts from the live simulator."""
     qpos = tuple(float(position) for position in qpos)
     if len(qpos) != 2 or not all(map(math.isfinite, qpos)):
         raise ValueError("Expected two finite Panda gripper joint positions")
     goal_state = env.parsed_problem["goal_state"]
-    goals = tuple(tuple(goal) for goal in goal_state if goal[0] == "on")
-    if set(goals) != set(ON_GOALS):
+    placement_predicates = {goal[0] for goal in goals}
+    actual = {tuple(goal) for goal in goal_state if goal[0] in placement_predicates}
+    if actual != set(goals):
         raise ValueError("Unexpected BDDL placement goals for local success")
     gripper = env.robots[0].gripper
-    return Frame(qpos, tuple(bool(env._eval_predicate(goal)) for goal in ON_GOALS),
-                 tuple(bool(env._check_grasp(gripper, env.get_object(goal[1]))) for goal in ON_GOALS))
+    return Frame(qpos, tuple(bool(env._eval_predicate(goal)) for goal in goals),
+                 tuple(bool(env._check_grasp(gripper, env.get_object(goal[1]))) for goal in goals))
 
 
-def admitted_records(buffer, success, local_success, metadata, chunk_count):
+def _placement_delay(segment, interval, goals):
+    if not isinstance(segment, dict):
+        return None, "missing_segment"
+    required = {"object_id", "interval", "first_on_step", "confirmed_step"}
+    missing = sorted(required - segment.keys())
+    if missing:
+        return None, "missing_fields:" + ",".join(missing)
+    first, confirmed = segment["first_on_step"], segment["confirmed_step"]
+    left, right = interval
+    if (segment["interval"] != [left, right]
+            or segment["object_id"] not in {goal[1] for goal in goals}
+            or type(first) is not int or type(confirmed) is not int
+            or not left <= first <= confirmed == right):
+        return None, "invalid_placement_timing_or_segment"
+    return confirmed - first, None
+
+
+def admitted_records(buffer, success, local_success, metadata, chunk_count, *,
+                     max_placement_delay=None, decisions=None, goals=ON_GOALS):
     if success:
         return buffer
     if not local_success or metadata is None:
@@ -189,8 +231,30 @@ def admitted_records(buffer, success, local_success, metadata, chunk_count):
         if type(start) is not int or type(end) is not int or not previous_end < start <= end <= steps:
             raise ValueError("Invalid placement interval in local success trace")
         previous_end = end
-    complete = {i for i, (start, end) in enumerate(prefixes)
-                if end - start + 1 == REPLAN_STEPS
-                and any(left <= start <= end <= right for left, right in intervals)}
-    # Some inference calls have no valid visual key. Use the recorded inference index.
-    return [record for record in buffer if record[3] in complete]
+    complete = [(i, start, end) for i, (start, end) in enumerate(prefixes)
+                if end - start + 1 == REPLAN_STEPS]
+    # Count only buffered records with visual keys, using their inference indices.
+    buffered_indices = {record[3] for record in buffer}
+    segments = metadata.get("segments")
+    if not isinstance(segments, (list, tuple)):
+        segments = ()
+    kept_indices = set()
+    for index, (left, right) in enumerate(intervals):
+        candidates = {i for i, start, end in complete
+                      if left <= start <= end <= right and i in buffered_indices}
+        segment = segments[index] if index < len(segments) else None
+        delay, issue = _placement_delay(segment, (left, right), goals)
+        keep = max_placement_delay is None or (delay is not None and delay <= max_placement_delay)
+        if keep:
+            kept_indices.update(candidates)
+        if decisions is not None:
+            decisions.append(dict(
+                segment_index=index, interval=[left, right],
+                object_id=segment.get("object_id") if isinstance(segment, dict) else None,
+                delay=delay, threshold=max_placement_delay, keep=keep,
+                reason=("filter_disabled" if max_placement_delay is None else
+                        issue or ("within_threshold" if keep else "delay_above_threshold")),
+                candidate_chunks=len(candidates), kept_chunks=len(candidates) if keep else 0,
+                rejected_chunks=0 if keep else len(candidates),
+            ))
+    return [record for record in buffer if record[3] in kept_indices]

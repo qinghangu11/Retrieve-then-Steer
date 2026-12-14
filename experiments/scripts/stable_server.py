@@ -13,7 +13,9 @@ from openpi.policies.policy import Policy
 MEMORY = os.environ.get('LIBERO_EVAL_MODE') == 'memory'
 if MEMORY:
     from memory_policy import enable_memory
-    enable_memory(local_success=json.loads(os.environ.get('LIBERO_LOCAL_SUCCESS', 'null')) is not None)
+    local_config = json.loads(os.environ.get('LIBERO_LOCAL_SUCCESS', 'null'))
+    enable_memory(local_success=local_config is not None,
+                  max_placement_delay=(local_config or {}).get('max_placement_delay'))
 
 original_infer = Policy.infer
 lock = threading.Lock()
